@@ -15,6 +15,7 @@ import (
 	"vocallabs.com/pandora/services/github"
 	"vocallabs.com/pandora/services/handler"
 	"vocallabs.com/pandora/services/review"
+	"vocallabs.com/pandora/services/runner"
 	"vocallabs.com/pandora/services/service"
 	"vocallabs.com/pandora/services/store"
 )
@@ -62,6 +63,16 @@ func main() {
 	defer stop()
 
 	svc := service.New(ctx, cfg, st, ghc, rv, prSource, log)
+
+	// Tests run through the host's Docker (the socket is mounted into this container).
+	rn := &runner.Runner{SourcesDir: cfg.SourcesDir, Network: cfg.TestNetwork, GH: ghc, Log: log}
+	if err := rn.Check(ctx); err != nil {
+		log.Warn("docker is not reachable: tests will report an error until it is (mount /var/run/docker.sock)", "err", err)
+	} else {
+		rn.Cleanup(ctx) // remove test containers/images a previous crash left behind
+		log.Info("tests enabled", "sources", cfg.SourcesDir, "network", cfg.TestNetwork)
+	}
+	svc.SetTester(rn)
 	if err := svc.Recover(ctx); err != nil {
 		log.Error("recover", "err", err)
 	}

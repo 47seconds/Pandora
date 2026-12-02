@@ -1,0 +1,11 @@
+# Basic checks for Eva: Pandora runs these against every pull request, and a PR cannot change them.
+# One check per line: METHOD /path [expected status]. Long form for more:
+#   - request: GET /health
+#     status: 200
+#     json: {status: healthy}      # top-level keys of the JSON answer
+#     contains: healthy            # text the body must contain
+# Keep checks read-only (GETs): the test container shares the UAT network.
+
+- request: GET /health
+  status: 200
+  json: {status: healthy, service: eva}

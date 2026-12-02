@@ -1,0 +1,24 @@
+# Feature tests for a pull request.
+#
+# Copy this file to a NEW file in this folder, named after your feature (for example login-rate-limit.yaml),
+# and add checks for what your PR adds or changes. Pandora runs only the files a pull request adds or changes,
+# in the PR's own build, after the smoke and basic stages pass. Files starting with "_" (like this one) never run.
+# A PR without a feature test file skips this stage.
+#
+# One check per line:  METHOD /path [expected status]       (status defaults to 200)
+#
+#   - GET /export/csv 200
+#
+# Long form, for a request body, headers, or looking inside the answer:
+#
+#   - name: creating an item works
+#     request: POST /items
+#     headers: {Content-Type: application/json}
+#     body: '{"name": "demo"}'
+#     status: 201
+#     json: {name: demo}           # top-level keys of the JSON answer must match
+#     contains: demo               # text the body must contain
+#
+# Rules: paths only (never a full URL: checks can only talk to your service), allowed methods are
+# GET, POST, PUT, PATCH, DELETE, and a failed check is retried once. Keep checks read-only where you can:
+# the test container runs on the shared UAT network.

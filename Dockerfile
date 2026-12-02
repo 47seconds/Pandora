@@ -9,7 +9,8 @@ RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache
 
 # Final stage
 FROM alpine:latest
-RUN apk add --no-cache ca-certificates tzdata
+# docker-cli: tests run PR code through the host's Docker (the socket is mounted in docker-compose.yml)
+RUN apk add --no-cache ca-certificates tzdata docker-cli
 RUN addgroup -S appgroup && adduser -S appuser -G appgroup && mkdir /data && chown appuser:appgroup /data
 USER appuser
 WORKDIR /app

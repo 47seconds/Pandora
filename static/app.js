@@ -16,9 +16,11 @@
     needs_human: ['Needs human', 'amber'], blocked: ['Blocked', 'red'], error: ['Error', 'red'],
     superseded: ['Superseded', 'grey'], rejected: ['Rejected', 'red'], merged: ['Merged', 'purple'], closed: ['Closed', 'grey'],
     draft: ['Draft', 'grey'], none: ['Not reviewed', 'grey'],
+    testing: ['Testing', 'blue'], tests_passed: ['Tests passed', 'green'], tests_failed: ['Tests failed', 'red'],
+    test_error: ['Test error', 'amber'], approved: ['Approved', 'purple'],
   };
   const badge = (k) => { const [l, c] = STATUS[k] || [k, 'grey']; return `<span class="badge b-${c}">${esc(l)}</span>`; };
-  const prStatus = (p) => p.latest_run && p.latest_run.status === 'rejected' ? badge('rejected') : p.state === 'closed' ? badge(p.merged ? 'merged' : 'closed') : p.draft ? badge('draft') : badge(p.latest_run ? p.latest_run.status : 'none');
+  const prStatus = (p) => p.latest_run && ['rejected', 'tests_failed'].includes(p.latest_run.status) ? badge(p.latest_run.status) : p.state === 'closed' ? badge(p.merged ? 'merged' : 'closed') : p.draft ? badge('draft') : badge(p.latest_run ? p.latest_run.status : 'none');
 
   const short = (sha) => esc((sha || '').slice(0, 7));
   const when = (iso) => iso ? new Date(iso).toLocaleString() : '';
@@ -53,12 +55,12 @@
     let body = null;
     try { body = await res.json(); } catch {}
     if (res.status === 401) { state.user = null; stopRefresh(); renderLogin(); throw new Error('signed out'); }
-    if (!res.ok) throw new Error((body && body.error) || 'Request failed (' + res.status + ')');
+    if (!res.ok) { const err = new Error((body && body.error) || 'Request failed (' + res.status + ')'); err.body = body; throw err; }
     return body;
   }
 
   function stopRefresh() { if (state.timer) { clearInterval(state.timer); state.timer = null; } }
-  function startRefresh(fn) { stopRefresh(); state.timer = setInterval(() => { if (!document.hidden) fn(); }, 30000); }
+  function startRefresh(fn, ms = 30000) { stopRefresh(); state.timer = setInterval(() => { if (!document.hidden) fn(); }, ms); }
 
   // ---------- chrome ----------
   function shell(active, inner) {
@@ -146,16 +148,16 @@
   }
 
   // ---------- PR detail ----------
-  async function renderPR(rid, id) {
+  async function renderPR(rid, id, silent = false) {
     stopRefresh();
-    shell('', '<div class="muted">Loading…</div>');
+    if (!silent) shell('', '<div class="muted">Loading…</div>');
     let data;
     try { data = await api('/api/v1/prs/' + encodeURIComponent(id)); } catch (e) {
       if (rid === state.rid) $('main').innerHTML = `<a class="back" href="#/my">← Back</a><div class="card empty">${esc(e.message)}</div>`;
       return;
     }
     if (rid !== state.rid) return;
-    const { pr, runs, decisions = [], can_decide: canDecide = false } = data;
+    const { pr, runs, decisions = [], stages = [], can_decide: canDecide = false, decide_stage: decideStage = '' } = data;
     const latest = runs[0];
     const admin = isAdmin(state.user.role) && pr.state === 'open';
     let users = [];
@@ -168,13 +170,18 @@
       <h1>${esc(pr.title) || '(no title)'} ${prStatus(pr)}</h1>
       <p class="muted"><span class="mono">${esc(pr.repo)}#${pr.number}</span> · by ${esc(pr.author)} · into ${esc(pr.base_ref || 'main')} ·
         <a href="${esc(gh)}" target="_blank" rel="noopener noreferrer">View on GitHub</a></p>
-      ${decideCard(pr, latest, canDecide, admin)}
+      ${decideCard(pr, canDecide, admin, decideStage)}
+      ${pipelineCard(pr, latest, stages, decisions)}
       ${reviewersCard(pr, admin, users, flash)}
       <h2>AI review history</h2>
       <div class="card">${runs.length ? runs.map((r, i) => runHTML(r, i === 0, decisions.filter((d) => d.run_id === r.id))).join('') : '<div class="empty">No AI review has run for this PR.</div>'}</div>`;
     $('back').onclick = (e) => { if (history.length > 1) { e.preventDefault(); history.back(); } };
-    if (canDecide) wireDecision(rid, pr, latest);
+    if (canDecide) wireDecision(rid, pr, latest, decideStage);
     if (admin) wireReviewers(rid, pr);
+    // while the pipeline is still moving, keep the page current (but never while someone is typing)
+    if (pr.state === 'open' && latest && ['queued', 'ai_review', 'ai_passed', 'testing'].includes(latest.status)) {
+      startRefresh(() => { const a = document.activeElement; if (a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)) return; renderPR(rid, id, true); }, 10000);
+    }
   }
 
   // Everyone with access sees who the reviewers are. Admins can add and remove them, so one
@@ -209,20 +216,26 @@
   const DEFAULT_REJECT_REASON = 'PR description and code changes do not match.';
 
   // The AI could not confirm the PR matches its description: a human decides.
-  function decideCard(pr, latest, canDecide, admin) {
-    if (!latest || latest.status !== 'needs_human' || pr.state !== 'open') return '';
+  const DEFAULT_FINAL_REJECT_REASON = 'Not approved after reviewing the changes and test results.';
+
+  // A reviewer is needed at one of two points: the AI could not confirm the PR matches its description
+  // ("ai"), or all tests passed and someone decides whether to merge ("final"). The server says which.
+  function decideCard(pr, canDecide, admin, stage) {
+    if (!stage || pr.state !== 'open') return '';
+    const fin = stage === 'final';
     if (!canDecide) {
       const none = pr.reviewers.length === 0;
-      return `<div class="banner"><strong>Waiting for human review.</strong> ${none ? 'No reviewer is assigned. ' : ''}Only a reviewer assigned to this pull request can approve or reject it.${
+      return `<div class="banner"><strong>${fin ? 'Tests passed. Waiting for a reviewer\'s final decision.' : 'Waiting for human review.'}</strong> ${none ? 'No reviewer is assigned. ' : ''}Only a reviewer assigned to this pull request can approve or reject it.${
         admin ? ' Add a reviewer below (you can add yourself).' : ''}</div>`;
     }
     return `<div class="card pad decide">
-      <h2>Human review needed</h2>
-      <p class="muted">The AI could not confirm this pull request matches its description. Approve to let it continue, or reject to close it and tell the author why.</p>
-      <div class="toolbar"><button class="primary" id="approve">Approve</button><button id="reject">Reject…</button></div>
+      <h2>${fin ? 'Tests passed: approve and merge?' : 'Human review needed'}</h2>
+      <p class="muted">${fin ? 'All tests passed. Approve to merge this pull request, or reject to close it and tell the author why.'
+        : 'The AI could not confirm this pull request matches its description. Approve to let it continue, or reject to close it and tell the author why.'}</p>
+      <div class="toolbar"><button class="primary" id="approve">${fin ? 'Approve and merge' : 'Approve'}</button><button id="reject">Reject…</button></div>
       <div id="rejectbox" hidden>
         <label for="reason">Reason (posted to the pull request)</label>
-        <textarea id="reason" rows="3" maxlength="2000">${esc(DEFAULT_REJECT_REASON)}</textarea>
+        <textarea id="reason" rows="3" maxlength="2000">${esc(fin ? DEFAULT_FINAL_REJECT_REASON : DEFAULT_REJECT_REASON)}</textarea>
         <div class="toolbar"><button class="danger" id="confirmreject">Reject and close PR</button><button id="cancelreject">Cancel</button></div>
       </div>
       <div class="error" id="decerr"></div>
@@ -240,6 +253,12 @@
       } catch (e) {
         if (e.message === 'signed out') return;
         $('decerr').textContent = e.message;
+        if (e.body && e.body.open_on_github) { // GitHub will not merge it by itself: a person has to finish it there
+          const a = document.createElement('a');
+          a.href = 'https://github.com/' + pr.repo + '/pull/' + pr.number;
+          a.target = '_blank'; a.rel = 'noopener noreferrer'; a.textContent = ' Open it on GitHub →';
+          $('decerr').appendChild(a);
+        }
         document.querySelectorAll('.decide button').forEach((b) => (b.disabled = false));
       }
     };
@@ -251,6 +270,55 @@
       if (!reason) { $('decerr').textContent = 'A reason is required to reject.'; return; }
       send('reject', reason);
     };
+  }
+
+  // ---- the pipeline: AI review -> tests (smoke, basic, feature) -> final decision, for the latest commit
+  const STAGE_TITLES = { smoke: 'Smoke: build and start', basic: 'Basic checks', feature: "Feature tests (this PR's)" };
+  const MARK = { ok: '✓', bad: '✕', wait: '…', running: '●', warn: '!', skip: '–', idle: '' };
+
+  function pipelineCard(pr, latest, stages, decisions) {
+    if (!latest) return '';
+    const st = latest.status;
+    const mine = decisions.filter((d) => d.run_id === latest.id);
+    const dec = (stage) => mine.find((d) => d.stage === stage);
+    const who = (d) => (d.actor_login === 'Pandora' ? 'Pandora' : '@' + esc(d.actor_login));
+    const atAI = ['queued', 'ai_review', 'needs_human', 'blocked', 'error'].includes(st) || (st === 'rejected' && dec('ai') && dec('ai').decision === 'rejected');
+
+    let ai;
+    if (st === 'queued' || st === 'ai_review') ai = ['running', 'In progress'];
+    else if (st === 'needs_human') ai = ['wait', 'Waiting for a human reviewer'];
+    else if (st === 'blocked') ai = ['bad', 'Blocked: critical issues found'];
+    else if (st === 'error') ai = ['warn', 'Could not finish: ' + esc(latest.error)];
+    else if (st === 'superseded') ai = ['skip', 'Replaced by a newer commit'];
+    else if (dec('ai') && dec('ai').decision === 'rejected') ai = ['bad', 'Rejected by ' + who(dec('ai'))];
+    else if (dec('ai')) ai = ['ok', 'Approved by ' + who(dec('ai')) + ' after human review'];
+    else ai = ['ok', 'Passed'];
+
+    const mystages = ['smoke', 'basic', 'feature'].map((n) => stages.find((x) => x.run_id === latest.id && x.name === n)).filter(Boolean);
+    let tests;
+    if (atAI || st === 'superseded') tests = ['idle', 'Not started'];
+    else if (st === 'ai_passed') tests = ['wait', 'Waiting to start'];
+    else if (st === 'testing') tests = ['running', mystages.length ? 'Running' : 'Waiting for its turn'];
+    else if (st === 'tests_failed') tests = ['bad', 'Failed'];
+    else if (st === 'test_error') tests = ['warn', 'Could not run: ' + esc(latest.error)];
+    else tests = mystages.length && mystages.every((x) => x.status === 'skipped') ? ['skip', 'Skipped'] : ['ok', 'Passed'];
+
+    let fin;
+    if (st === 'tests_passed') fin = ['wait', 'Waiting for a reviewer to approve and merge'];
+    else if (st === 'approved') fin = ['ok', 'Approved and merged by ' + (dec('final') ? who(dec('final')) : 'a reviewer')];
+    else if (st === 'rejected' && dec('final')) fin = ['bad', 'Rejected by ' + who(dec('final'))];
+    else if (st === 'tests_failed') fin = ['bad', 'Closed by Pandora because the tests failed'];
+    else fin = ['idle', 'Not reached'];
+
+    const sub = mystages.map((x) => {
+      const cls = { passed: 'ok', failed: 'bad', skipped: 'skip', running: 'running', error: 'warn' }[x.status] || 'idle';
+      const time = x.duration_ms >= 1000 ? ' <span class="muted">' + (x.duration_ms / 1000).toFixed(x.duration_ms < 10000 ? 1 : 0) + 's</span>' : '';
+      const detail = x.status === 'failed' ? `<pre class="log">${esc(x.detail)}</pre>` : x.detail ? `<div class="muted">${esc(x.detail.split('\n')[0])}</div>` : '';
+      return `<li class="step ${cls}"><span class="dot" aria-hidden="true">${MARK[cls]}</span><div><strong>${esc(STAGE_TITLES[x.name])}</strong> <span class="muted">${esc(x.status)}</span>${time}${detail}</div></li>`;
+    }).join('');
+    const step = ([c, text], title, extra = '') => `<li class="step ${c}"><span class="dot" aria-hidden="true">${MARK[c]}</span><div><strong>${title}</strong> <span class="muted">${text}</span>${extra}</div></li>`;
+    return `<div class="card pad" id="pipeline"><h2>Pipeline<span class="sub">commit ${short(latest.sha)}</span></h2>
+      <ol class="steps">${step(ai, 'AI review')}${step(tests, 'Tests', sub ? `<ul class="substeps">${sub}</ul>` : '')}${step(fin, 'Final decision')}</ol></div>`;
   }
 
   function runHTML(r, latest, decisions = []) {
@@ -269,7 +337,11 @@
       if (rep.missing_tests) body += '<p class="muted">No tests accompany these changes.</p>';
     }
     for (const d of decisions) {
-      body += `<div class="decision ${d.decision}"><strong>${d.decision === 'approved' ? 'Approved' : 'Rejected'} by @${esc(d.actor_login)}</strong>
+      let title;
+      if (d.stage === 'tests') title = 'Closed by Pandora: tests failed'; // not a person: no @
+      else if (d.decision === 'approved') title = (d.stage === 'final' ? 'Approved and merged by @' : 'Approved by @') + esc(d.actor_login);
+      else title = 'Rejected by @' + esc(d.actor_login);
+      body += `<div class="decision ${d.decision}"><strong>${title}</strong>
         <span class="muted">${esc(when(d.created_at))}</span>${d.reason ? `<div>${esc(d.reason)}</div>` : ''}</div>`;
     }
     return `<div class="run ${latest ? '' : 'old'}"><div class="head">${badge(r.status)}<span class="mono">${short(r.sha)}</span>
@@ -343,7 +415,7 @@
     startRefresh(load);
   }
 
-  const AI_ORDER = ['ai_passed', 'needs_human', 'blocked', 'error', 'ai_review', 'queued', 'none'];
+  const AI_ORDER = ['tests_passed', 'testing', 'ai_passed', 'needs_human', 'blocked', 'error', 'test_error', 'tests_failed', 'ai_review', 'queued', 'none'];
   function barTable(rows, total) {
     return rows.length ? `<table class="bars"><tbody>${rows.map(([name, n, extra]) => `
       <tr><td>${name}</td><td><progress max="${Math.max(total, 1)}" value="${n}" aria-label="${n}"></progress></td><td>${n}${extra ? ` <span class="muted">${esc(extra)}</span>` : ''}</td></tr>`).join('')}</tbody></table>`
@@ -364,7 +436,7 @@
       </div>
       <div class="card pad"><h2>Pull requests per week<span class="sub">last 12 weeks</span></h2><div id="chartbox"></div></div>
       <div class="grid2">
-        <div class="card pad"><h2>AI review status<span class="sub">open PRs</span></h2>${barTable(aiRows, s.open)}</div>
+        <div class="card pad"><h2>Pipeline status<span class="sub">open PRs</span></h2>${barTable(aiRows, s.open)}</div>
         <div class="card pad"><h2>Waiting on reviewer<span class="sub">open PRs</span></h2>${barTable(s.awaiting_review.map((a) => [esc(a.name), a.open]), maxR)}</div>
         <div class="card pad"><h2>Top authors<span class="sub">all tracked PRs</span></h2>${barTable(s.top_authors.map((a) => [esc(a.name), a.total, a.open ? a.open + ' open' : '']), maxA)}</div>
         <div class="card pad"><h2>By repository</h2>${barTable(s.by_repo.map((a) => [esc(a.name), a.total, a.open ? a.open + ' open' : '']), maxP)}</div>

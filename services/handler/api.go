@@ -74,10 +74,15 @@ func mayReview(u *model.User, p *model.PRWithRun) bool {
 	return isReviewer(p, u.GitHubLogin)
 }
 
-// canDecide is true while the PR is open and its latest run is waiting for a human.
-func canDecide(u *model.User, p *model.PRWithRun) bool {
-	return p.State == "open" && p.LatestRun != nil && p.LatestRun.Status == model.StatusNeedsHuman && mayReview(u, p)
+// awaitingHuman is true when the PR's latest run is at a decision point: the AI asked for a person
+// (needs_human), or all tests passed and the reviewer decides whether to merge (tests_passed).
+func awaitingHuman(p *model.PRWithRun) bool {
+	return p.State == "open" && p.LatestRun != nil &&
+		(p.LatestRun.Status == model.StatusNeedsHuman || p.LatestRun.Status == model.StatusTestsPassed)
 }
+
+// canDecide is true when the PR awaits a decision and this user is allowed to make it.
+func canDecide(u *model.User, p *model.PRWithRun) bool { return awaitingHuman(p) && mayReview(u, p) }
 
 // getPR returns a PR with its run history and human decisions. Non-admins can only open PRs
 // they authored or were asked to review; anything else is reported as not found.
@@ -106,7 +111,20 @@ func (s *Server) getPR(c *gin.Context) {
 		serverError(c)
 		return
 	}
-	c.JSON(200, gin.H{"pr": p, "runs": runs, "decisions": decisions, "can_decide": canDecide(current(c), p)})
+	stages, err := s.store.ListStages(c.Request.Context(), id)
+	if err != nil {
+		serverError(c)
+		return
+	}
+	stage := "" // which decision this PR is waiting for: "ai" (needs a human) or "final" (merge or not)
+	if awaitingHuman(p) {
+		stage = model.DecisionStageAI
+		if p.LatestRun.Status == model.StatusTestsPassed {
+			stage = model.DecisionStageFinal
+		}
+	}
+	c.JSON(200, gin.H{"pr": p, "runs": runs, "decisions": decisions, "stages": stages,
+		"can_decide": canDecide(current(c), p), "decide_stage": stage})
 }
 
 const maxReasonLen = 2000
@@ -155,12 +173,15 @@ func (s *Server) decide(c *gin.Context) {
 		c.JSON(403, gin.H{"error": msg})
 		return
 	}
-	if p.LatestRun == nil || p.LatestRun.ID != in.RunID || p.LatestRun.Status != model.StatusNeedsHuman || p.State != "open" {
+	if !awaitingHuman(p) || p.LatestRun.ID != in.RunID {
 		c.JSON(409, gin.H{"error": "this pull request changed or was already decided; refresh the page"})
 		return
 	}
 	err = s.svc.Decide(c.Request.Context(), actor, p, in.RunID, in.Decision == "approve", in.Reason)
+	var notMergeable *service.NotMergeableError
 	switch {
+	case errors.As(err, &notMergeable):
+		c.JSON(409, gin.H{"error": notMergeable.Msg, "open_on_github": true})
 	case errors.Is(err, store.ErrStale):
 		c.JSON(409, gin.H{"error": "this pull request changed or was already decided; refresh the page"})
 	case errors.Is(err, service.ErrGitHub):

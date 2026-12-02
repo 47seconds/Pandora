@@ -12,7 +12,47 @@ const (
 	StatusError      = "error"       // review itself failed
 	StatusSuperseded = "superseded"  // newer commit/edit replaced this run
 	StatusRejected   = "rejected"    // a human rejected it (the PR is closed); never superseded
+
+	StatusTesting     = "testing"      // smoke/basic/feature tests are running on UAT
+	StatusTestsPassed = "tests_passed" // all tests passed (or none apply): waiting for the final decision
+	StatusTestsFailed = "tests_failed" // a test failed; Pandora closed the PR. Final, never superseded
+	StatusTestError   = "test_error"   // tests could not run (our side broke); the PR stays open
+	StatusApproved    = "approved"     // final approval given and the PR merged. Final, never superseded
 )
+
+// Test stages and their results.
+const (
+	StageSmoke   = "smoke"
+	StageBasic   = "basic"
+	StageFeature = "feature"
+
+	StageRunning = "running"
+	StagePassed  = "passed"
+	StageFailed  = "failed"
+	StageSkipped = "skipped"
+	StageError   = "error"
+)
+
+// Where in the pipeline a human decision was made.
+const (
+	DecisionStageAI    = "ai"    // the AI asked for a human
+	DecisionStageFinal = "final" // after tests passed: approve and merge, or reject
+	DecisionStageTests = "tests" // Pandora closed the PR because tests failed
+)
+
+// SystemActor is who "closes" a PR when its tests fail. It is not a GitHub user.
+const SystemActor = "Pandora"
+
+type Stage struct {
+	ID         int64  `json:"id"`
+	RunID      int64  `json:"run_id"`
+	Name       string `json:"name"`
+	Status     string `json:"status"`
+	Detail     string `json:"detail"`
+	DurationMS int64  `json:"duration_ms"`
+	StartedAt  string `json:"started_at"`
+	FinishedAt string `json:"finished_at"`
+}
 
 // Decision is one human verdict on a run that needed review.
 type Decision struct {
@@ -20,6 +60,7 @@ type Decision struct {
 	RunID      int64  `json:"run_id"`
 	PRID       int64  `json:"pr_id"`
 	SHA        string `json:"sha"`
+	Stage      string `json:"stage"`    // ai | final | tests
 	Decision   string `json:"decision"` // approved | rejected
 	Reason     string `json:"reason"`
 	ActorID    int64  `json:"actor_id"`

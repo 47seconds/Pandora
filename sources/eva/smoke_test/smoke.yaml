@@ -1,0 +1,19 @@
+# How Pandora builds and starts Eva to test a pull request (smoke stage).
+# Defaults: dockerfile: Dockerfile, health: /health, startup_timeout: 90s.
+
+port: 8747
+
+# Eva's Dockerfile does `COPY .env ./`, but .env is gitignored, so a clean checkout has none.
+# Give the build an empty one (Eva loads it with godotenv and ignores a missing/empty file).
+touch:
+  - .env
+
+# Test values only. NEVER put real secrets here. The test container joins the UAT network, so leave
+# database/queue/Hasura values pointing nowhere: that way a test instance (and any background job in it)
+# cannot read or change real UAT data. Only add a real internal URL (for example
+# CITADEL_BASE_URL: http://citadel:3000) when a check really needs that call, and keep such checks read-only.
+env:
+  PORT: "8747"
+  ENV: test                              # not "prod": Eva's cron job stays off
+  HASURA_URL: http://127.0.0.1:1/none    # Eva would otherwise default to http://hasura:8080 (real UAT)
+  HASURA_METADATA_URL: http://127.0.0.1:1/none

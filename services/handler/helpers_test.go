@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -35,6 +36,8 @@ const (
 )
 
 // fakeGH plays both api.github.com and github.com (OAuth) for the tests.
+var prPath = regexp.MustCompile(`/pulls/\d+$`)
+
 type fakeGH struct {
 	mu            sync.Mutex
 	head          string
@@ -46,7 +49,9 @@ type fakeGH struct {
 	failClose     bool
 	reviewerCalls []string // "POST login" / "DELETE login" on /requested_reviewers
 	failReviewers bool
-	diff          string // unified diff served for PR #7 ("" = a harmless one-line change)
+	diff          string   // unified diff served for PR #7 ("" = a harmless one-line change)
+	mergeStatus   int      // 0 = merge succeeds, otherwise the HTTP status GitHub answers with
+	merges        []string // "sha method" of each merge request
 }
 
 var ghUsers = map[string]map[string]any{
@@ -77,7 +82,7 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(u)
 	case r.URL.Path == "/user/emails":
 		json.NewEncoder(w).Encode([]map[string]any{{"email": "carol@private.com", "primary": true, "verified": true}})
-	case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/pulls/7"):
+	case r.Method == "GET" && prPath.MatchString(r.URL.Path):
 		if strings.Contains(r.Header.Get("Accept"), "diff") {
 			if f.diff != "" {
 				io.WriteString(w, f.diff)
@@ -119,6 +124,17 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			f.reviewerCalls = append(f.reviewerCalls, r.Method+" "+l)
 		}
 		io.WriteString(w, "{}")
+	case r.Method == "PUT" && strings.HasSuffix(r.URL.Path, "/merge"):
+		b, _ := io.ReadAll(r.Body)
+		var m map[string]string
+		json.Unmarshal(b, &m)
+		if f.mergeStatus != 0 {
+			w.WriteHeader(f.mergeStatus)
+			io.WriteString(w, `{"message":"Pull Request is not mergeable"}`)
+			return
+		}
+		f.merges = append(f.merges, m["sha"]+" "+m["merge_method"])
+		io.WriteString(w, `{"merged":true}`)
 	case r.Method == "PATCH" && strings.Contains(r.URL.Path, "/pulls/"):
 		if f.failClose {
 			w.WriteHeader(403)
@@ -133,11 +149,12 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 type testApp struct {
-	url string
-	st  *store.Store
-	svc *service.Service
-	gh  *fakeGH
-	cfg *config.Config
+	ghURL string
+	url   string
+	st    *store.Store
+	svc   *service.Service
+	gh    *fakeGH
+	cfg   *config.Config
 }
 
 type fakeSource struct{ calls *int }
@@ -167,7 +184,7 @@ func newApp(t *testing.T, mut func(*config.Config), withSource bool) *testApp {
 	t.Cleanup(func() { st.Close() })
 
 	cfg := &config.Config{WebhookSecret: whSecret, JWTSecret: jwtSecret, JWTTTL: time.Hour, AllowedRepos: map[string]bool{},
-		MaxDiffBytes: 1000, ReviewTimeout: 10 * time.Second, BootstrapAdmin: "boss", BackfillDays: 90}
+		MaxDiffBytes: 1000, ReviewTimeout: 10 * time.Second, TestTimeout: 30 * time.Second, MergeMethod: "merge", BootstrapAdmin: "boss", BackfillDays: 90}
 	if mut != nil {
 		mut(cfg)
 	}
@@ -186,7 +203,7 @@ func newApp(t *testing.T, mut func(*config.Config), withSource bool) *testApp {
 	srv := httptest.NewServer(handler.New(handler.Deps{Config: cfg, Store: st, Svc: svc,
 		Auth: auth.NewManager(jwtSecret, time.Hour), OAuth: oa, Log: log}))
 	t.Cleanup(srv.Close)
-	return &testApp{url: srv.URL, st: st, svc: svc, gh: gh, cfg: cfg}
+	return &testApp{url: srv.URL, ghURL: ghSrv.URL, st: st, svc: svc, gh: gh, cfg: cfg}
 }
 
 // browser is an HTTP client with a cookie jar that does not follow redirects.
@@ -289,4 +306,13 @@ func (p pr) event() map[string]any {
 		ev["requested_reviewer"] = map[string]any{"login": p.reviewer}
 	}
 	return ev
+}
+
+// newServiceLike builds another Service over the same database and fake GitHub (a "restarted" Pandora).
+func newServiceLike(t *testing.T, a *testApp) *service.Service {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	return service.New(ctx, a.cfg, a.st, github.NewClientWithBase(github.StaticToken("tok"), a.ghURL), review.Mock{}, nil, log)
 }

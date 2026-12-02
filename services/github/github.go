@@ -148,9 +148,19 @@ func (c *Client) do(ctx context.Context, repo, method, path, accept string, body
 	if resp.StatusCode >= 300 {
 		defer resp.Body.Close()
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return nil, fmt.Errorf("github %s %s: %s: %s", method, path, resp.Status, b)
+		return nil, &APIError{Method: method, Path: path, Status: resp.StatusCode, Body: string(b)}
 	}
 	return resp, nil
+}
+
+// APIError is a non-2xx answer from GitHub.
+type APIError struct {
+	Method, Path, Body string
+	Status             int
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("github %s %s: %d %s: %s", e.Method, e.Path, e.Status, http.StatusText(e.Status), e.Body)
 }
 
 const jsonAccept = "application/vnd.github+json"
@@ -265,4 +275,71 @@ func NewClientWithBase(src TokenSource, base string) *Client {
 	c := NewClient(src)
 	c.base = base
 	return c
+}
+
+// MergePR merges a pull request. sha must be the head commit the caller approved: GitHub refuses
+// (409) if the branch has moved on, so a merge can never include code nobody reviewed.
+// A PR that cannot be merged (conflicts, failing required checks, branch protection) is a 405.
+func (c *Client) MergePR(ctx context.Context, repo string, n int, sha, method string) error {
+	resp, err := c.do(ctx, repo, "PUT", fmt.Sprintf("/repos/%s/pulls/%d/merge", repo, n), jsonAccept,
+		map[string]string{"sha": sha, "merge_method": method})
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	return nil
+}
+
+// PRFile is one file a pull request changes.
+type PRFile struct {
+	Filename string `json:"filename"`
+	Status   string `json:"status"` // added | modified | removed | renamed | ...
+}
+
+// ListPRFiles lists the files a PR changes (GitHub caps this at 3000).
+func (c *Client) ListPRFiles(ctx context.Context, repo string, n int) ([]PRFile, error) {
+	var out []PRFile
+	for page := 1; page <= 30; page++ {
+		resp, err := c.do(ctx, repo, "GET", fmt.Sprintf("/repos/%s/pulls/%d/files?per_page=100&page=%d", repo, n, page), jsonAccept, nil)
+		if err != nil {
+			return nil, err
+		}
+		var raw []PRFile
+		err = json.NewDecoder(resp.Body).Decode(&raw)
+		resp.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, raw...)
+		if len(raw) < 100 {
+			break
+		}
+	}
+	return out, nil
+}
+
+// Tarball streams the repository contents at a commit as a .tar.gz (no .git directory). The caller closes it.
+// The download has no overall timeout; the context bounds it.
+func (c *Client) Tarball(ctx context.Context, repo, sha string) (io.ReadCloser, error) {
+	token, err := c.src.Token(ctx, repo)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, "GET", c.base+"/repos/"+repo+"/tarball/"+sha, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", jsonAccept)
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	resp, err := (&http.Client{}).Do(req) // follows the redirect to codeload.github.com
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != 200 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		resp.Body.Close()
+		return nil, &APIError{Method: "GET", Path: "/repos/" + repo + "/tarball/" + sha, Status: resp.StatusCode, Body: string(b)}
+	}
+	return resp.Body, nil
 }

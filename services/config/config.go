@@ -42,6 +42,11 @@ type Config struct {
 	MaxDiffBytes  int
 	ReviewTimeout time.Duration
 	BackfillDays  int // how far back the PR backfill reaches
+
+	SourcesDir  string        // per-service test definitions (sources/<repo-name>/...)
+	TestNetwork string        // Docker network test containers join (the UAT network)
+	TestTimeout time.Duration // one test run, from start to finish
+	MergeMethod string        // merge | squash | rebase
 }
 
 func Load() (*Config, error) {
@@ -66,6 +71,10 @@ func Load() (*Config, error) {
 		MaxDiffBytes:      envInt("PANDORA_MAX_DIFF_BYTES", 200_000),
 		ReviewTimeout:     time.Duration(envInt("PANDORA_REVIEW_TIMEOUT_SEC", 300)) * time.Second,
 		BackfillDays:      envInt("PANDORA_BACKFILL_DAYS", 90),
+		SourcesDir:        env("PANDORA_SOURCES_DIR", "./sources"),
+		TestNetwork:       env("PANDORA_TEST_NETWORK", "vocal"),
+		TestTimeout:       time.Duration(envInt("PANDORA_TEST_TIMEOUT_MIN", 20)) * time.Minute,
+		MergeMethod:       env("PANDORA_MERGE_METHOD", "merge"),
 		AllowedRepos:      map[string]bool{},
 	}
 	for _, r := range strings.Split(get("PANDORA_ALLOWED_REPOS"), ",") {
@@ -75,6 +84,11 @@ func Load() (*Config, error) {
 	}
 
 	var errs []error
+	switch c.MergeMethod {
+	case "merge", "squash", "rebase":
+	default:
+		errs = append(errs, fmt.Errorf("PANDORA_MERGE_METHOD must be merge, squash or rebase, not %q", c.MergeMethod))
+	}
 	if u, err := url.Parse(c.PublicURL); err != nil || c.PublicURL == "" || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		errs = append(errs, errors.New("PANDORA_PUBLIC_URL is required, e.g. https://pandora-dev.vocallabs.ai"))
 	} else {

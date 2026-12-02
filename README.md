@@ -1,9 +1,9 @@
-# Pandora: PR review service (Phase 1)
+# Pandora: PR review, test and merge service
 
 Runs on the UAT server. GitHub only sends it events; all review work happens here.
 
-**Phase 1 scope:** PR raised/updated -> AI review -> result posted back. Nothing after that yet
-(tests, approval, deploy come in later phases).
+**Scope so far:** PR raised/updated -> AI review (a human decides when it is unsure) -> tests on UAT (smoke, basic, feature)
+-> a reviewer approves and Pandora merges. Not built yet: build/push/deploy, production tests and rollback, notifications.
 
 ## Layout
     main.go                 entrypoint (wiring + graceful shutdown)
@@ -15,10 +15,12 @@ Runs on the UAT server. GitHub only sends it events; all review work happens her
       handler/              gin routes + HTTP handlers (webhook, GitHub login, dashboard API)
       service/              pipeline logic (supersede, run lifecycle)
       github/               webhook verification, GitHub REST client, App auth, OAuth, PR sync
-      review/               AI reviewer (anthropic, mock) + verdict policy
+      review/               AI reviewer (anthropic, openrouter, mock) + verdict policy
+      runner/               test runner: builds a PR with Docker on UAT and runs HTTP checks (smoke, basic, feature)
     static/                 dashboard (plain HTML/CSS/JS, no build); served at /dashboard/
-    sources/<service>/      per-service test definitions (smoke_test, basic_test, feature_test)
-                            forge, citadel, eva scaffolded; filled in the testing phase
+    sources/<repo>/         Pandora's own test definitions per repo: smoke_test/smoke.yaml, basic_test/basic.yaml
+                            (eva is set up; forge and citadel are still empty, so their PRs are not tested)
+    templates/              files to copy into service repos (pandora-test/feat-test/_template.yaml)
 
 ## Flow
 1. `POST /webhook/github` receives a `pull_request` event (HMAC-verified).
@@ -28,7 +30,8 @@ Runs on the UAT server. GitHub only sends it events; all review work happens her
    (critical issue -> block, mismatch/unrelated/truncated diff -> needs_human, empty description -> needs_human).
 5. Result is stored, posted as one updating PR comment, and set as commit status `pandora/ai-review`.
 
-Run statuses: `queued -> ai_review -> ai_passed | needs_human | blocked | error`, or `superseded`.
+Run statuses: `queued -> ai_review -> ai_passed | needs_human | blocked | error`, then `testing -> tests_passed | tests_failed | test_error`,
+then `approved` (merged) or `rejected`; or `superseded` when a newer commit replaces it.
 Closing a PR supersedes all its runs. Runs interrupted by a restart are resumed on boot.
 
 ## Run
@@ -79,7 +82,7 @@ Create it once (GitHub org -> Settings -> Developer settings -> GitHub Apps -> N
 - **Webhook:** uncheck "Active" (events arrive via the workflow below). Or enable it with URL
   `https://<pandora>/webhook/github` + the same secret as `PANDORA_WEBHOOK_SECRET` and subscribe to
   "Pull request", and then the workflow is optional.
-- **Repository permissions:** Pull requests: Read & write; Commit statuses: Read & write; Metadata: Read.
+- **Repository permissions:** Pull requests: Read & write; **Contents: Read & write** (needed to merge approved PRs; clone and tests only need Read); Commit statuses: Read & write; Metadata: Read.
 - **Sign in with GitHub:** callback URL `https://<pandora>/auth/github/callback`; generate a **client secret**
   (set `PANDORA_GITHUB_CLIENT_ID` / `PANDORA_GITHUB_CLIENT_SECRET`); under Account permissions set
   **Email addresses: Read** (optional, lets Pandora show a private primary email). Keep "Expire user authorization
@@ -154,6 +157,57 @@ so the AI cannot wave it through; the PR comment and dashboard list the files). 
   in the meantime gives the reviewer a "changed, refresh" message instead of approving code they never saw.
 - Every decision is stored (who, when, which commit, reason) and shown in the PR's review history.
 
+## Tests
+When a run reaches **AI passed** (the AI passed it, or a human approved it after "needs human"), Pandora starts its tests
+automatically. The pipeline for the latest commit is shown on the PR page and in a PR comment:
+
+    AI review  ->  Tests: smoke -> basic -> feature  ->  final decision (a reviewer approves and Pandora merges)
+
+- **How:** the exact commit is downloaded from GitHub, built with the host's Docker, started once as a container on the UAT network
+  (`PANDORA_TEST_NETWORK`, default `vocal`, so a service can call the others by name), and HTTP checks run against it.
+  The container and image are always removed afterwards. One test run at a time; a new commit cancels a running one.
+- **smoke:** the build succeeds, the container starts, answers its health path, and stays up. **basic:** Pandora's own checks.
+  **feature:** the checks the PR itself ships. A failing stage stops the later ones.
+- **Which repo uses which files:** the repo name, lower-cased, is the folder under `sources/` (`Vocallabsai/eva` -> `sources/eva/`).
+  A repo without `sources/<name>/smoke_test/smoke.yaml` is not tested (its PRs go straight to the reviewer, never failed for it).
+
+**Pandora holds smoke and basic** (`sources/<repo>/smoke_test/smoke.yaml`, `basic_test/basic.yaml`), so a PR cannot weaken them:
+
+    port: 8747            # required: the port the service listens on
+    touch: [.env]         # empty files added to the build context (e.g. a gitignored file the Dockerfile COPYs)
+    env: {PORT: "8747"}   # test values only, never real secrets. dockerfile/health/startup_timeout have defaults
+    ---  basic.yaml
+    - GET /health 200
+    - {request: GET /health, json: {status: healthy}, contains: healthy}
+
+**Each repo ships its own feature tests**, one file per feature, in the PR that adds the feature:
+
+    pandora-test/feat-test/_template.yaml     (copy from templates/; never runs)
+    pandora-test/feat-test/login-rate-limit.yaml
+
+Pandora runs **only the files a PR adds or changes**, so older merged tests never block a new PR. A PR with none skips the
+feature stage (smoke and basic still run). Checks are paths only (`GET /export 200`, never a full URL), so a PR's tests can only
+talk to its own container. A failed check is retried once.
+
+**When tests fail:** Pandora comments (which stage, which check, the log) and **closes the PR as "Pandora"** (no `@`, so nobody is
+notified). To continue: fix, push, and reopen. **Only a real failure closes a PR.** If something on Pandora's side breaks (Docker
+unreachable, GitHub down, a broken definition, a build that keeps failing on a registry/network error) the run is marked
+`test_error`, a comment says so, and the PR is left open; reopening or a repeated delivery retries.
+
+**When tests pass:** nothing happens to the PR. A reviewer assigned to it sees **Approve and merge / Reject** on the dashboard
+(same rules as the human-review step: only an assigned reviewer, never the author). Approve merges it through the GitHub API with the
+approved commit's sha, so it can never merge code nobody tested. If GitHub will not merge it by itself (conflicts, required checks,
+branch protection) the dashboard says so and links to the PR: finish it on GitHub. Reject closes it with a reason.
+Notifications come later.
+
+**Server setup:** `docker-compose.yml` mounts `/var/run/docker.sock` into the `pandora` service and adds the host's docker group
+(`group_add: ["<gid>"]`, see `getent group docker`). That is root-equivalent access to the host: PRs that change a Dockerfile, a
+compose file or Kubernetes files therefore always need human approval first (see Human review), and Pandora alone chooses every
+`docker run` flag (no published ports, no mounts, no privileged mode, memory/CPU/pids limits, only the env from smoke.yaml).
+The GitHub App needs **Contents: Read & write** to merge (Read is enough for everything else).
+Test containers can reach every service on the UAT network, so keep checks that call other services read-only, and keep
+database/queue/Hasura values in `smoke.yaml` pointing nowhere, so a test instance cannot touch real data.
+
 ## PR data and sync
 Every `pull_request` webhook refreshes the stored PR (author, state, draft, merged, requested reviewers),
 including drafts and closed PRs; only open, non-draft PRs start an AI review.
@@ -166,7 +220,7 @@ removals are explicit (see Human review).
 ## API (session cookie required)
 - `GET /auth/me`, `POST /auth/logout`: any signed-in account
 - `GET /api/v1/me/prs?state=`, `GET /api/v1/me/reviews`, `GET /api/v1/prs/:id` (includes `decisions` and `can_decide`),
-  `POST /api/v1/prs/:id/decision` `{run_id, decision: approve|reject, reason}` (assigned reviewers only): `user`, `admin`
+  `POST /api/v1/prs/:id/decision` `{run_id, decision: approve|reject, reason}` (assigned reviewers only; at the AI step it lets the PR continue, after tests it merges): `user`, `admin`
 - `GET /api/v1/admin/prs?state=&repo=&author=&reviewer=&limit=&offset=`, `GET /api/v1/admin/stats`,
   `GET /api/v1/admin/users`, `PATCH /api/v1/admin/users/:id` `{role, active}` (admin: approve/promote only),
   `DELETE /api/v1/admin/users/:id` (super-admin only),

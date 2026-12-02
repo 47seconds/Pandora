@@ -56,13 +56,17 @@ VALUES (?, ?, ?, ?, ?, ?)`, prID, sha, descHash, model.StatusQueued, t, t)
 		`SELECT id, status FROM runs WHERE pr_id=? AND sha=? AND desc_hash=?`, prID, sha, descHash).Scan(&id, &status); err != nil {
 		return 0, false, err
 	}
-	if status == model.StatusSuperseded || status == model.StatusError {
+	if status == model.StatusSuperseded || status == model.StatusError || status == model.StatusTestError {
 		_, err = s.db.ExecContext(ctx,
 			`UPDATE runs SET status=?, verdict='', report='', error='', updated_at=? WHERE id=?`, model.StatusQueued, now(), id)
 		return id, err == nil, err
 	}
 	return id, false, nil
 }
+
+// finalStatuses are outcomes a PR's closing must never rewrite to "superseded": a human or Pandora
+// already decided, and GitHub's own "closed" webhook arrives right afterwards.
+const finalStatuses = `('superseded', 'rejected', 'approved', 'tests_failed')`
 
 // SupersedeOthers marks every run of the PR except keepID as superseded and
 // returns the ids that changed (so in-flight work can be cancelled).
@@ -74,7 +78,7 @@ func (s *Store) SupersedeOthers(ctx context.Context, prID, keepID int64) ([]int6
 	}
 	defer tx.Rollback()
 	rows, err := tx.QueryContext(ctx,
-		`SELECT id FROM runs WHERE pr_id=? AND id<>? AND status NOT IN (?, ?)`, prID, keepID, model.StatusSuperseded, model.StatusRejected)
+		`SELECT id FROM runs WHERE pr_id=? AND id<>? AND status NOT IN `+finalStatuses, prID, keepID)
 	if err != nil {
 		return nil, err
 	}
@@ -89,8 +93,8 @@ func (s *Store) SupersedeOthers(ctx context.Context, prID, keepID int64) ([]int6
 	}
 	rows.Close()
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE runs SET status=?, updated_at=? WHERE pr_id=? AND id<>? AND status NOT IN (?, ?)`,
-		model.StatusSuperseded, now(), prID, keepID, model.StatusSuperseded, model.StatusRejected); err != nil {
+		`UPDATE runs SET status=?, updated_at=? WHERE pr_id=? AND id<>? AND status NOT IN `+finalStatuses,
+		model.StatusSuperseded, now(), prID, keepID); err != nil {
 		return nil, err
 	}
 	return ids, tx.Commit()

@@ -26,6 +26,8 @@ type Service struct {
 	gh       *github.Client
 	reviewer review.Reviewer
 	source   PRSource // nil unless a GitHub App is configured (needed for backfill)
+	tester   Tester   // nil = no test stage: runs stay at ai_passed
+	testSem  chan struct{}
 	log      *slog.Logger
 
 	syncMu sync.Mutex
@@ -38,7 +40,7 @@ type Service struct {
 }
 
 func New(ctx context.Context, cfg *config.Config, st *store.Store, gh *github.Client, rv review.Reviewer, src PRSource, log *slog.Logger) *Service {
-	return &Service{cfg: cfg, store: st, gh: gh, reviewer: rv, source: src, log: log, baseCtx: ctx, cancels: map[int64]context.CancelFunc{}}
+	return &Service{cfg: cfg, store: st, gh: gh, reviewer: rv, source: src, log: log, baseCtx: ctx, cancels: map[int64]context.CancelFunc{}, testSem: make(chan struct{}, 1)}
 }
 
 // Wait blocks until in-flight reviews finish (used on shutdown).
@@ -139,6 +141,14 @@ func (o *Service) Recover(ctx context.Context) error {
 		o.log.Info("resuming interrupted run", "run", id)
 		o.start(id)
 	}
+	testing, err := o.store.TestingRunIDs(ctx)
+	if err != nil {
+		return err
+	}
+	for _, id := range testing {
+		o.log.Info("resuming interrupted tests", "run", id)
+		o.startTests(id) // starts over: stage rows are cleared
+	}
 	return nil
 }
 
@@ -230,6 +240,9 @@ func (o *Service) runReview(ctx context.Context, runID int64) {
 		log.Warn("comment failed", "err", err)
 	}
 	o.report(run, pr, state, desc)
+	if status == model.StatusAIPassed {
+		o.startTests(runID)
+	}
 }
 
 var errStale = fmt.Errorf("head moved")
