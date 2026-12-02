@@ -46,6 +46,7 @@ type fakeGH struct {
 	failClose     bool
 	reviewerCalls []string // "POST login" / "DELETE login" on /requested_reviewers
 	failReviewers bool
+	diff          string // unified diff served for PR #7 ("" = a harmless one-line change)
 }
 
 var ghUsers = map[string]map[string]any{
@@ -78,6 +79,10 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode([]map[string]any{{"email": "carol@private.com", "primary": true, "verified": true}})
 	case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/pulls/7"):
 		if strings.Contains(r.Header.Get("Accept"), "diff") {
+			if f.diff != "" {
+				io.WriteString(w, f.diff)
+				return
+			}
 			io.WriteString(w, "diff --git a/x b/x\n+hello")
 			return
 		}

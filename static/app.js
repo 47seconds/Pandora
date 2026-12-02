@@ -261,6 +261,7 @@
     if (r.error) body += `<div class="error">${esc(r.error)}</div>`;
     if (rep) {
       body += `<div>${esc(rep.summary)}</div>`;
+      if (rep.sensitive_files && rep.sensitive_files.length) body += '<h3>Build/deployment files changed (manual approval required)</h3>' + list(rep.sensitive_files.map((f) => `<span class="mono">${esc(f)}</span>`));
       if (rep.unrelated_changes && rep.unrelated_changes.length) body += '<h3>Unrelated changes</h3>' + list(rep.unrelated_changes.map(esc));
       if (rep.issues && rep.issues.length) body += '<h3>Issues</h3>' + list(rep.issues.map((i) => `<strong>${esc(i.severity)}</strong> <span class="mono">${esc(i.file)}</span>: ${esc(i.description)}`));
       if (rep.env_var_changes && rep.env_var_changes.length) body += '<h3>Env var changes</h3>' + list(rep.env_var_changes.map((v) => `<span class="mono">${esc(v)}</span>`));

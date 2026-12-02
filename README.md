@@ -128,8 +128,9 @@ signs a session JWT into an **HttpOnly, SameSite=Lax, Secure** cookie (`PANDORA_
 - Admins cannot change their own role/active state (no lock-out).
 
 ## Human review (when the AI says "needs human")
-A run lands in `needs_human` when the AI sees a mismatch, unrelated changes, a truncated diff, or the PR has no
-description. The PR page then shows a **Human review needed** card to whoever may decide:
+A run lands in `needs_human` when the AI sees a mismatch, unrelated changes, a truncated diff, the PR has no
+description, or **the PR changes a Dockerfile, a compose file or Kubernetes/Helm files** (detected from the diff by Pandora itself,
+so the AI cannot wave it through; the PR comment and dashboard list the files). The PR page then shows a **Human review needed** card to whoever may decide:
 - **Who:** **only a reviewer assigned to that PR** can approve or reject. Having the admin role does not count, and
   nobody reviews their own PR. Everyone else with access sees "waiting for human review".
 - **Reviewers are managed by admins and the super-admin**, so one unavailable reviewer never blocks a PR: on the PR page an
