@@ -65,6 +65,9 @@ Settings shows your GitHub username, name, email, avatar and role (read-only, re
 sign-in) and a Light / Dark / System theme switch (remembered in the browser).
 Users can only open PRs they authored or review; an admin can open any.
 
+The look follows the DialFlow dashboard (DialerDashboard): same colour tokens, sidebar layout and type. Its fonts (Inter,
+Bricolage Grotesque, IBM Plex Mono; latin subset) are bundled in `static/fonts/` because the CSP only allows same-origin files.
+
 To use a real frontend later, put its build output in `static/` (needs `index.html`, relative asset paths) or point
 `PANDORA_STATIC_DIR` elsewhere. A strict CSP is set (no inline scripts/styles; avatars allowed from GitHub).
 
