@@ -29,6 +29,7 @@ verdict:
 - "needs_human": mismatch, uncertainty, or notable risk a human should judge.
 - "block": critical problems.
 
+Keep the reply compact: at most 15 issues (most severe first), each description under 300 characters; at most 15 unrelated_changes.
 Reply with ONLY a JSON object, no prose, no code fences:
 {"matches_description":bool,"verdict":"pass|needs_human|block","summary":"2-4 sentences","unrelated_changes":[string],"issues":[{"severity":"critical|major|minor","file":string,"description":string}],"missing_tests":bool,"env_var_changes":[string],"has_migrations":bool}`
 
@@ -59,11 +60,35 @@ func userMessage(in Input) string {
 	return user
 }
 
+// Output token budgets: the first attempt uses maxTokens; if the model is cut off
+// (a truncated reply is unparseable JSON) we retry once with retryMaxTokens.
+const (
+	maxTokens      = 8192
+	retryMaxTokens = 16384
+)
+
+// errTruncated marks a reply that hit the output token limit.
+var errTruncated = errors.New("model reply was cut off at the output token limit")
+
+// withRetry runs one review attempt, retrying once with a larger budget if the
+// reply was truncated.
+func withRetry(call func(limit int) (*Result, error)) (*Result, error) {
+	r, err := call(maxTokens)
+	if errors.Is(err, errTruncated) {
+		r, err = call(retryMaxTokens)
+	}
+	return r, err
+}
+
 func (a *Anthropic) Review(ctx context.Context, in Input) (*Result, error) {
+	return withRetry(func(limit int) (*Result, error) { return a.review(ctx, in, limit) })
+}
+
+func (a *Anthropic) review(ctx context.Context, in Input, limit int) (*Result, error) {
 	user := userMessage(in)
 	payload, _ := json.Marshal(map[string]any{
 		"model":      a.model,
-		"max_tokens": 2048,
+		"max_tokens": limit,
 		"system":     systemPrompt,
 		"messages":   []map[string]string{{"role": "user", "content": user}},
 	})
@@ -88,6 +113,7 @@ func (a *Anthropic) Review(ctx context.Context, in Input) (*Result, error) {
 			Type string `json:"type"`
 			Text string `json:"text"`
 		} `json:"content"`
+		StopReason string `json:"stop_reason"`
 	}
 	if err := json.Unmarshal(body, &out); err != nil {
 		return nil, err
@@ -97,6 +123,9 @@ func (a *Anthropic) Review(ctx context.Context, in Input) (*Result, error) {
 		if c.Type == "text" {
 			text += c.Text
 		}
+	}
+	if out.StopReason == "max_tokens" {
+		return nil, fmt.Errorf("anthropic (max_tokens=%d): %w", limit, errTruncated)
 	}
 	return parseResult(text)
 }

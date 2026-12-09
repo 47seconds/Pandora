@@ -24,9 +24,13 @@ func NewOpenRouter(key, model string) *OpenRouter {
 }
 
 func (o *OpenRouter) Review(ctx context.Context, in Input) (*Result, error) {
+	return withRetry(func(limit int) (*Result, error) { return o.review(ctx, in, limit) })
+}
+
+func (o *OpenRouter) review(ctx context.Context, in Input, limit int) (*Result, error) {
 	payload, _ := json.Marshal(map[string]any{
 		"model":      o.model,
-		"max_tokens": 2048,
+		"max_tokens": limit,
 		"messages": []map[string]string{
 			{"role": "system", "content": systemPrompt},
 			{"role": "user", "content": userMessage(in)},
@@ -53,6 +57,7 @@ func (o *OpenRouter) Review(ctx context.Context, in Input) (*Result, error) {
 			Message struct {
 				Content string `json:"content"`
 			} `json:"message"`
+			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
 		Error *struct {
 			Message string `json:"message"`
@@ -66,6 +71,9 @@ func (o *OpenRouter) Review(ctx context.Context, in Input) (*Result, error) {
 	}
 	if len(out.Choices) == 0 {
 		return nil, fmt.Errorf("openrouter: empty response")
+	}
+	if out.Choices[0].FinishReason == "length" {
+		return nil, fmt.Errorf("openrouter (max_tokens=%d): %w", limit, errTruncated)
 	}
 	return parseResult(out.Choices[0].Message.Content)
 }

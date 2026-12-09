@@ -40,3 +40,34 @@ func TestOpenRouterErrorInBody(t *testing.T) {
 		t.Fatalf("err=%v", err)
 	}
 }
+
+func TestOpenRouterRetriesOnTruncation(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 1 {
+			w.Write([]byte(`{"choices":[{"finish_reason":"length","message":{"content":"{\"verdict\":\"pass\",\"issues\":[{\"file\":\"a\"}"}}]}`))
+			return
+		}
+		w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"content":"{\"matches_description\":true,\"verdict\":\"pass\",\"summary\":\"ok\"}"}}]}`))
+	}))
+	defer srv.Close()
+	o := NewOpenRouter("k", "m")
+	o.base = srv.URL
+	res, err := o.Review(context.Background(), Input{})
+	if err != nil || res.Verdict != VerdictPass || calls != 2 {
+		t.Fatalf("res=%+v err=%v calls=%d", res, err, calls)
+	}
+}
+
+func TestOpenRouterTruncatedTwiceIsClearError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"choices":[{"finish_reason":"length","message":{"content":"{\"verdict\":"}}]}`))
+	}))
+	defer srv.Close()
+	o := NewOpenRouter("k", "m")
+	o.base = srv.URL
+	if _, err := o.Review(context.Background(), Input{}); err == nil || !strings.Contains(err.Error(), "cut off") {
+		t.Fatalf("err=%v", err)
+	}
+}
